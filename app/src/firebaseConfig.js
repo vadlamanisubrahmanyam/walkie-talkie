@@ -1,10 +1,14 @@
-// Fill these in from Firebase console → Project settings → Your apps → Web app config.
+// Firebase web config from Firebase console → Project settings → Your apps → Web app.
 // This is safe to commit (Firebase web config is not a secret) as long as your
-// Firestore/Storage security rules actually enforce access control (see firestore.rules).
+// Firestore security rules actually enforce access control (see firestore.rules).
+//
+// v0.2: Firebase *Storage* is no longer used. Voice clips are small (16 kHz mono
+// AAC, ~3 KB per second) and are stored directly inside the Firestore clip
+// document. Storage buckets on new projects require the paid Blaze plan, so
+// dropping it means the whole app runs on the free Spark plan.
 
 import { initializeApp } from "firebase/app";
 import { initializeFirestore } from "firebase/firestore";
-import { getStorage } from "firebase/storage";
 
 const firebaseConfig = {
   apiKey: "AIzaSyC7YnH27cYfIu-09uwcVgxC_P4oqhUe7hg",
@@ -14,26 +18,19 @@ const firebaseConfig = {
   storageBucket: "walkie-talkie-6f866.firebasestorage.app",
   messagingSenderId: "1007349613163",
   appId: "1:1007349613163:web:a60f73928a39fa103f272e",
-  measurementId: "G-P8G8E6MCXT"
+  measurementId: "G-P8G8E6MCXT",
 };
 
-// Lets screens show a clear, specific message ("Firebase isn't configured
-// yet") instead of a cryptic SDK error (auth/invalid-api-key, etc.) when
-// someone hasn't filled in their real project keys yet.
 export function isFirebaseConfigured() {
   return Object.values(firebaseConfig).every((v) => !String(v).includes("REPLACE_ME"));
 }
 
 export const app = initializeApp(firebaseConfig);
 
-// getFirestore(app) opens Firestore's default WebChannel/streaming
-// transport, which assumes a browser environment. In React Native this
-// doesn't reliably error — it just hangs indefinitely on reads/writes with
-// no exception thrown, which looks exactly like a frozen "Creating..."
-// spinner. Long-polling is the supported transport for RN.
+// Firestore's default WebChannel streaming transport is unreliable in React
+// Native (reads/writes can hang with no error). Long-polling is the supported
+// transport for RN.
 export const db = initializeFirestore(app, {
   experimentalForceLongPolling: true,
   useFetchStreams: false,
 });
-
-export const storage = getStorage(app);

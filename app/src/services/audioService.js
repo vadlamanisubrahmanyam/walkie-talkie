@@ -1,110 +1,218 @@
 import { Audio } from "expo-av";
 import * as FileSystem from "expo-file-system";
-import { app } from "../firebaseConfig";
+
+// Voice-optimised recording: 16 kHz mono AAC at 24 kbps (~3 KB/s). The old
+// HIGH_QUALITY preset (44.1 kHz stereo, 128 kbps) made clips ~5x larger for
+// no audible benefit on speech, and too big to fit in a Firestore document.
+const VOICE_RECORDING_OPTIONS = {
+  isMeteringEnabled: false,
+  android: {
+    extension: ".m4a",
+    outputFormat: Audio.AndroidOutputFormat.MPEG_4,
+    audioEncoder: Audio.AndroidAudioEncoder.AAC,
+    sampleRate: 16000,
+    numberOfChannels: 1,
+    bitRate: 24000,
+  },
+  ios: {
+    extension: ".m4a",
+    outputFormat: Audio.IOSOutputFormat.MPEG4AAC,
+    audioQuality: Audio.IOSAudioQuality.MEDIUM,
+    sampleRate: 16000,
+    numberOfChannels: 1,
+    bitRate: 24000,
+    linearPCMBitDepth: 16,
+    linearPCMIsBigEndian: false,
+    linearPCMIsFloat: false,
+  },
+  web: { mimeType: "audio/webm", bitsPerSecond: 24000 },
+};
+
+export const MAX_CLIP_MS = 60000;
+export const MIN_CLIP_MS = 400;
+export const CLIP_MIME_TYPE = "audio/mp4";
 
 let recording = null;
 
-export async function requestPermissions() {
+export async function hasMicPermission() {
+  const { status } = await Audio.getPermissionsAsync();
+  return status === "granted";
+}
+
+export async function requestMicPermission() {
   const { status } = await Audio.requestPermissionsAsync();
   return status === "granted";
 }
 
-export async function startRecording() {
-  if (recording) {
-    // Defensive cleanup: if a previous Recording object was never properly
-    // unloaded (e.g. an earlier error path), expo-av's native layer still
-    // thinks a recording is active and prepareToRecordAsync() below will
-    // throw "Only one Recording object can be prepared at a given time."
-    try {
-      await recording.stopAndUnloadAsync();
-    } catch (e) {
-      // Already stopped/unloaded natively — safe to ignore.
-    }
-    recording = null;
-  }
-
+async function setPlaybackMode() {
   await Audio.setAudioModeAsync({
     allowsRecordingIOS: false,
-    playsInSilentModeIOS: false,
+    playsInSilentModeIOS: true,
+    shouldDuckAndroid: true,
+    playThroughEarpieceAndroid: false,
     staysActiveInBackground: false,
   });
-  recording = new Audio.Recording();
-  await recording.prepareToRecordAsync(Audio.RecordingOptionsPresets.HIGH_QUALITY);
-  await recording.startAsync();
 }
 
-// Stops recording, uploads the clip to Storage, returns { downloadUrl, durationMs }.
-export async function stopRecordingAndUpload(channelId) {
-  if (!recording) throw new Error("No active recording");
+export async function startRecording() {
+  if (recording) {
+    // A previous Recording object that was never unloaded makes
+    // prepareToRecordAsync throw "Only one Recording object can be prepared".
+    try {
+      await recording.stopAndUnloadAsync();
+    } catch (e) {}
+    recording = null;
+  }
+  await stopPlayback();
+  await Audio.setAudioModeAsync({
+    allowsRecordingIOS: true,
+    playsInSilentModeIOS: true,
+    shouldDuckAndroid: true,
+    playThroughEarpieceAndroid: false,
+    staysActiveInBackground: false,
+  });
+  const rec = new Audio.Recording();
+  recording = rec;
+  try {
+    await rec.prepareToRecordAsync(VOICE_RECORDING_OPTIONS);
+    await rec.startAsync();
+  } catch (e) {
+    recording = null;
+    try {
+      await rec.stopAndUnloadAsync();
+    } catch (ignored) {}
+    drain();
+    throw e;
+  }
+}
 
-  const finalStatus = await recording.stopAndUnloadAsync();
-  const uri = recording.getURI();
-  const durationMs = finalStatus.durationMillis ?? 0;
+// Stops the recording and returns { audio (base64 or null if too short), durationMs }.
+export async function stopRecording() {
+  const rec = recording;
+  if (!rec) throw new Error("No active recording");
   recording = null;
 
-  // Both uploadBytes() and uploadString() were tried, and both fail here:
-  // the Firebase JS SDK's Storage module internally builds a Blob from an
-  // ArrayBuffer/Uint8Array before uploading, and React Native's Blob
-  // polyfill explicitly doesn't support that constructor form ("Creating
-  // blobs from 'ArrayBuffer' and 'ArrayBufferView' are not supported").
-  // That's inside the SDK itself, not something we can work around by
-  // changing how we read the file — so we bypass the SDK's storage module
-  // entirely and upload straight to the Storage REST endpoint via
-  // FileSystem.uploadAsync(), which streams the file from disk over a real
-  // HTTP request and never constructs a JS Blob at all.
-  const bucket = app.options.storageBucket;
-  if (!bucket || bucket.includes("REPLACE_ME")) {
-    throw new Error(
-      "storageBucket is missing or still a placeholder in src/firebaseConfig.js — copy the exact value from Firebase Console > Project settings > General > Your apps."
-    );
+  let durationMs = 0;
+  try {
+    const status = await rec.stopAndUnloadAsync();
+    durationMs = status?.durationMillis ?? 0;
+  } catch (e) {
+    // Android throws if stop() is called within ~0.5s of start() because no
+    // audio frames were written yet — treat it as an accidental tap.
+    await setPlaybackMode().catch(() => {});
+    drain();
+    return { audio: null, durationMs: 0 };
   }
-  const objectPath = `clips/${channelId}/${Date.now()}.m4a`;
-  const encodedPath = encodeURIComponent(objectPath);
-  const uploadUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket}/o?name=${encodedPath}`;
+  const uri = rec.getURI();
+  await setPlaybackMode().catch(() => {});
 
-  const uploadResult = await FileSystem.uploadAsync(uploadUrl, uri, {
-    httpMethod: "POST",
-    uploadType: FileSystem.FileSystemUploadType.BINARY_CONTENT,
-    headers: { "Content-Type": "audio/m4a" },
-  });
-
-  if (uploadResult.status < 200 || uploadResult.status >= 300) {
-    // Surface Google's actual error body (e.g. "The specified bucket does
-    // not exist") instead of just the status code — this is the detail
-    // that actually tells you what's wrong, rather than requiring another
-    // round trip to find out.
-    let detail = uploadResult.body;
-    try {
-      const parsed = JSON.parse(uploadResult.body);
-      detail = parsed?.error?.message || uploadResult.body;
-    } catch (e) {
-      // body wasn't JSON — use it as-is (already assigned above)
+  let audio = null;
+  try {
+    if (uri && durationMs >= MIN_CLIP_MS) {
+      audio = await FileSystem.readAsStringAsync(uri, { encoding: FileSystem.EncodingType.Base64 });
     }
-    throw new Error(`Upload failed (HTTP ${uploadResult.status}) on bucket "${bucket}": ${detail}`);
+  } finally {
+    if (uri) FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => {});
+    drain();
   }
-
-  const responseJson = JSON.parse(uploadResult.body);
-  const downloadToken = responseJson.downloadTokens;
-  const downloadUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodedPath}?alt=media&token=${downloadToken}`;
-
-  return { downloadUrl, durationMs };
+  return { audio, durationMs };
 }
 
 export async function cancelRecording() {
-  if (!recording) return;
-  try {
-    await recording.stopAndUnloadAsync();
-  } catch (e) {
-    // already stopped — ignore
-  }
+  const rec = recording;
   recording = null;
+  if (rec) {
+    try {
+      await rec.stopAndUnloadAsync();
+    } catch (e) {}
+    const uri = rec.getURI();
+    if (uri) FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => {});
+  }
+  await setPlaybackMode().catch(() => {});
+  drain();
 }
 
-export async function playClip(url) {
-  const { sound } = await Audio.Sound.createAsync({ uri: url });
-  await sound.playAsync();
-  // Free the sound once playback finishes.
-  sound.setOnPlaybackStatusUpdate((s) => {
-    if (s.didJustFinish) sound.unloadAsync();
-  });
+// --- Playback queue -----------------------------------------------------
+// Incoming clips are played one at a time, in order, and never while you are
+// talking (they wait until you release the button).
+
+const queue = [];
+let current = null; // { sound, clip, finish }
+let draining = false;
+let listener = null;
+
+// fn(clip | null) is called when a clip starts playing / playback goes idle.
+export function setPlaybackListener(fn) {
+  listener = fn;
+}
+
+function notify(clip) {
+  if (listener) listener(clip);
+}
+
+export function enqueueClip(clip) {
+  if (!clip?.audio) return;
+  queue.push(clip);
+  drain();
+}
+
+async function playOne(clip) {
+  const file = `${FileSystem.cacheDirectory}clip-${clip.id}.m4a`;
+  await FileSystem.writeAsStringAsync(file, clip.audio, { encoding: FileSystem.EncodingType.Base64 });
+  let sound = null;
+  try {
+    await setPlaybackMode();
+    ({ sound } = await Audio.Sound.createAsync({ uri: file }, { shouldPlay: false }));
+    notify(clip);
+    await new Promise((resolve) => {
+      // Safety net in case the player never reports "finished".
+      const guard = setTimeout(resolve, (clip.durationMs || MAX_CLIP_MS) + 5000);
+      const finish = () => {
+        clearTimeout(guard);
+        resolve();
+      };
+      current = { sound, clip, finish };
+      sound.setOnPlaybackStatusUpdate((s) => {
+        if (s.didJustFinish || (!s.isLoaded && s.error)) finish();
+      });
+      sound.playAsync().catch(finish);
+    });
+  } finally {
+    current = null;
+    if (sound) await sound.unloadAsync().catch(() => {});
+    notify(null);
+    FileSystem.deleteAsync(file, { idempotent: true }).catch(() => {});
+  }
+}
+
+async function drain() {
+  if (draining) return;
+  draining = true;
+  try {
+    while (queue.length > 0 && !recording) {
+      const clip = queue.shift();
+      try {
+        await playOne(clip);
+      } catch (e) {
+        console.warn("Playback failed", e);
+      }
+    }
+  } finally {
+    draining = false;
+  }
+}
+
+export async function stopPlayback() {
+  const c = current;
+  if (c) {
+    try {
+      await c.sound.stopAsync();
+    } catch (e) {}
+    c.finish();
+  }
+}
+
+export async function clearPlaybackQueue() {
+  queue.length = 0;
+  await stopPlayback();
 }

@@ -2,82 +2,114 @@ import {
   collection,
   addDoc,
   doc,
-  setDoc,
   getDoc,
   query,
   orderBy,
   onSnapshot,
   serverTimestamp,
   limit,
+  writeBatch,
 } from "firebase/firestore";
 import { db } from "../firebaseConfig";
+import { INVITE_CODE_ALPHABET, INVITE_CODE_LENGTH } from "../utils/validation";
 
 // --- Channels -----------------------------------------------------------
-// A channel is a closed group, same mental model as a FamilyCircle circle:
-// created with a name, joined only via an explicit invite code.
+// A channel is a closed group: created with a name, joined only via an
+// explicit invite code.
 
 function generateInviteCode() {
-  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no ambiguous chars
   let code = "";
-  for (let i = 0; i < 6; i++) {
-    code += chars[Math.floor(Math.random() * chars.length)];
+  for (let i = 0; i < INVITE_CODE_LENGTH; i++) {
+    code += INVITE_CODE_ALPHABET[Math.floor(Math.random() * INVITE_CODE_ALPHABET.length)];
   }
   return code;
 }
 
-export async function createChannel(name, ownerName) {
-  const inviteCode = generateInviteCode();
-  const ref = await addDoc(collection(db, "channels"), {
-    name,
-    inviteCode,
-    ownerName,
-    createdAt: serverTimestamp(),
-  });
-  await setDoc(doc(db, "channels", ref.id, "members", ownerName), {
-    joinedAt: serverTimestamp(),
-  });
-  // Lookup doc so joinChannelByCode can resolve a code -> channelId without
-  // querying/scanning the channels collection.
-  await setDoc(doc(db, "channelsByCode", inviteCode), { channelId: ref.id });
-  return { id: ref.id, inviteCode };
+// Picks a code that isn't already taken. The rules forbid overwriting an
+// existing channelsByCode doc, so a collision would otherwise surface as a
+// confusing "permission denied".
+async function pickFreeInviteCode() {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const code = generateInviteCode();
+    const snap = await getDoc(doc(db, "channelsByCode", code));
+    if (!snap.exists()) return code;
+  }
+  throw new Error("Couldn't generate a unique invite code — please try again.");
 }
 
-export async function joinChannelByCode(inviteCode, memberName) {
-  // NOTE: for a small closed-group app, scanning channels by invite code
-  // client-side is fine at this scale. If the channel list grows large,
-  // move this lookup into a Cloud Function keyed on inviteCode instead.
-  const snap = await getDoc(doc(db, "channelsByCode", inviteCode));
-  if (!snap.exists()) {
-    throw new Error("Invite code not found");
-  }
-  const channelId = snap.data().channelId;
-  await setDoc(doc(db, "channels", channelId, "members", memberName), {
+export async function createChannel(name, { deviceId, userName }) {
+  const inviteCode = await pickFreeInviteCode();
+  const channelRef = doc(collection(db, "channels"));
+
+  // One atomic batch: either the channel, its owner membership and the code
+  // lookup all exist, or none of them do (no half-created channels).
+  const batch = writeBatch(db);
+  batch.set(channelRef, {
+    name,
+    inviteCode,
+    ownerName: userName,
+    ownerId: deviceId,
+    createdAt: serverTimestamp(),
+  });
+  batch.set(doc(db, "channels", channelRef.id, "members", deviceId), {
+    name: userName,
     joinedAt: serverTimestamp(),
   });
-  return channelId;
+  batch.set(doc(db, "channelsByCode", inviteCode), { channelId: channelRef.id });
+  await batch.commit();
+
+  return { id: channelRef.id, name, inviteCode };
+}
+
+export async function joinChannelByCode(inviteCode, { deviceId, userName }) {
+  const codeSnap = await getDoc(doc(db, "channelsByCode", inviteCode));
+  if (!codeSnap.exists()) {
+    const err = new Error("No channel uses that invite code. Check the code and try again.");
+    err.code = "app/code-not-found";
+    throw err;
+  }
+  const channelId = codeSnap.data().channelId;
+  const channelSnap = await getDoc(doc(db, "channels", channelId));
+  const name = channelSnap.exists() ? channelSnap.data().name : inviteCode;
+
+  const batch = writeBatch(db);
+  batch.set(doc(db, "channels", channelId, "members", deviceId), {
+    name: userName,
+    joinedAt: serverTimestamp(),
+  });
+  await batch.commit();
+
+  return { id: channelId, name, inviteCode };
 }
 
 // --- Voice clips ("transmissions") --------------------------------------
+// The audio itself (base64 AAC) lives in the clip document. A 60 s clip at
+// 24 kbps is ~240 KB of base64, comfortably under Firestore's 1 MiB doc limit.
 
-export async function sendClip({ channelId, senderName, downloadUrl, durationMs }) {
+export async function sendClip({ channelId, senderId, senderName, audio, mimeType, durationMs }) {
   await addDoc(collection(db, "channels", channelId, "clips"), {
+    senderId,
     senderName,
-    downloadUrl,
-    durationMs,
+    audio,
+    mimeType,
+    durationMs: Math.round(durationMs),
     sentAt: serverTimestamp(),
   });
 }
 
-// Live-listens for new clips in a channel, most recent last.
-// Caller is responsible for only auto-playing clips newer than "now".
-export function listenToClips(channelId, callback) {
-  const q = query(
-    collection(db, "channels", channelId, "clips"),
-    orderBy("sentAt", "desc"),
-    limit(30)
+// Live-listens for the most recent clips in a channel, oldest first.
+export function listenToClips(channelId, onClips, onError) {
+  const q = query(collection(db, "channels", channelId, "clips"), orderBy("sentAt", "desc"), limit(20));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const clips = snapshot.docs.map((d) => ({
+        id: d.id,
+        ...d.data({ serverTimestamps: "estimate" }),
+        pending: d.metadata.hasPendingWrites,
+      }));
+      onClips(clips.reverse(), { fromCache: snapshot.metadata.fromCache });
+    },
+    (err) => onError && onError(err)
   );
-  return onSnapshot(q, (snapshot) => {
-    const clips = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
-    callback(clips.reverse());
-  });
 }

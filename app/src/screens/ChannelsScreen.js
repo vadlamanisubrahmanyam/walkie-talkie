@@ -1,14 +1,29 @@
 import React, { useState } from "react";
-import { View, Text, FlatList, Pressable, TextInput, StyleSheet, Alert, ActivityIndicator } from "react-native";
+import {
+  View,
+  Text,
+  ScrollView,
+  Pressable,
+  TextInput,
+  StyleSheet,
+  Alert,
+  ActivityIndicator,
+  Keyboard,
+} from "react-native";
 import { createChannel, joinChannelByCode } from "../services/firestoreService";
-import { isFirebaseConfigured } from "../firebaseConfig";
-import { validateChannelName, validateInviteCode } from "../utils/validation";
+import { validateChannelName, validateInviteCode, validateUserName, normalizeInviteCode } from "../utils/validation";
+import { friendlyFirebaseError } from "../utils/firebaseErrors";
 import { withTimeout } from "../utils/withTimeout";
 
-// v1: channel list is stored locally (AsyncStorage) since there is no user
-// auth yet — each device just remembers which channel ids/names it has
-// joined. Swap for a proper per-user query once auth is added.
-export default function ChannelsScreen({ navigation, joinedChannels, setJoinedChannels, userName }) {
+const TIMEOUT_MSG = "Timed out talking to Firebase — check your WiFi/mobile data and that the Firestore database exists.";
+
+export default function ChannelsScreen({ navigation, profile, channels, setChannels, setUserName }) {
+  const { deviceId, userName } = profile;
+
+  // --- First-run: a display name is required before create/join ----------
+  const [nameDraft, setNameDraft] = useState("");
+  const [nameError, setNameError] = useState(null);
+
   const [newChannelName, setNewChannelName] = useState("");
   const [createError, setCreateError] = useState(null);
   const [creating, setCreating] = useState(false);
@@ -17,92 +32,118 @@ export default function ChannelsScreen({ navigation, joinedChannels, setJoinedCh
   const [joinError, setJoinError] = useState(null);
   const [joining, setJoining] = useState(false);
 
-  // Turns a raw Firebase/JS error into something a non-developer can act on.
-  function friendlyError(e) {
-    if (!isFirebaseConfigured()) {
-      return "Firebase isn't set up yet — add your project keys to src/firebaseConfig.js.";
+  const busy = creating || joining;
+  const identity = { deviceId, userName };
+
+  const openChannel = (channel) => navigation.navigate("Channel", { channel, userName, deviceId });
+
+  const addChannel = (channel) => {
+    setChannels([channel, ...channels.filter((c) => c.id !== channel.id)]);
+  };
+
+  const handleSaveName = () => {
+    const check = validateUserName(nameDraft);
+    if (!check.valid) {
+      setNameError(check.error);
+      return;
     }
-    if (e?.code === "permission-denied") {
-      return "Firestore rules blocked this — check firestore.rules is deployed.";
-    }
-    if (e?.message?.includes("Network")) {
-      return "No connection — check WiFi/mobile data and try again.";
-    }
-    return e?.message || "Something went wrong. Please try again.";
-  }
+    Keyboard.dismiss();
+    setUserName(check.value);
+  };
 
   const handleCreate = async () => {
+    if (busy) return;
     const check = validateChannelName(newChannelName);
     if (!check.valid) {
       setCreateError(check.error);
       return;
     }
+    Keyboard.dismiss();
     setCreateError(null);
     setCreating(true);
     try {
-      const { id, inviteCode } = await withTimeout(
-        createChannel(check.value, userName),
-        15000,
-        "Timed out talking to Firebase — check your connection and try again."
-      );
-      const channel = { id, name: check.value, inviteCode };
-      setJoinedChannels([...joinedChannels, channel]);
+      const channel = await withTimeout(createChannel(check.value, identity), 20000, TIMEOUT_MSG);
+      addChannel(channel);
       setNewChannelName("");
-      Alert.alert("Channel created", `Invite code: ${inviteCode}\n\nShare this code so others can join.`, [
-        { text: "OK", onPress: () => navigation.navigate("Channel", { channel, userName }) },
+      Alert.alert("Channel created", `Invite code: ${channel.inviteCode}\n\nShare this code so others can join.`, [
+        { text: "Open channel", onPress: () => openChannel(channel) },
       ]);
     } catch (e) {
-      setCreateError(friendlyError(e));
+      setCreateError(friendlyFirebaseError(e));
     } finally {
       setCreating(false);
     }
   };
 
   const handleJoin = async () => {
+    if (busy) return;
     const check = validateInviteCode(joinCode);
     if (!check.valid) {
       setJoinError(check.error);
       return;
     }
+    const existing = channels.find((c) => c.inviteCode === check.value);
+    if (existing) {
+      setJoinCode("");
+      openChannel(existing);
+      return;
+    }
+    Keyboard.dismiss();
     setJoinError(null);
     setJoining(true);
     try {
-      const channelId = await withTimeout(
-        joinChannelByCode(check.value, userName),
-        15000,
-        "Timed out talking to Firebase — check your connection and try again."
-      );
-      const channel = { id: channelId, name: check.value, inviteCode: check.value };
-      setJoinedChannels([...joinedChannels, channel]);
+      const channel = await withTimeout(joinChannelByCode(check.value, identity), 20000, TIMEOUT_MSG);
+      addChannel(channel);
       setJoinCode("");
-      navigation.navigate("Channel", { channel, userName });
+      openChannel(channel);
     } catch (e) {
-      setJoinError(friendlyError(e));
+      setJoinError(e?.code === "app/code-not-found" ? e.message : friendlyFirebaseError(e));
     } finally {
       setJoining(false);
     }
   };
 
+  const confirmRemove = (channel) => {
+    Alert.alert("Remove channel?", `Remove "${channel.name}" from this phone? You can rejoin with code ${channel.inviteCode}.`, [
+      { text: "Cancel", style: "cancel" },
+      { text: "Remove", style: "destructive", onPress: () => setChannels(channels.filter((c) => c.id !== channel.id)) },
+    ]);
+  };
+
+  if (!userName) {
+    return (
+      <ScrollView style={styles.container} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+        <Text style={styles.title}>Welcome to PocketPTT</Text>
+        <Text style={styles.body}>Pick the name other people will see when you talk.</Text>
+        <TextInput
+          style={[styles.input, nameError && styles.inputError]}
+          placeholder="Your name (e.g. Subbu)"
+          value={nameDraft}
+          onChangeText={(t) => {
+            setNameDraft(t);
+            if (nameError) setNameError(null);
+          }}
+          maxLength={20}
+          autoFocus
+          returnKeyType="done"
+          onSubmitEditing={handleSaveName}
+        />
+        {nameError ? <Text style={styles.errorText}>{nameError}</Text> : null}
+        <Pressable style={[styles.button, !nameDraft.trim() && styles.buttonDisabled]} onPress={handleSaveName}>
+          <Text style={styles.buttonText}>Continue</Text>
+        </Pressable>
+      </ScrollView>
+    );
+  }
+
   return (
-    <View style={styles.container}>
-      <Text style={styles.title}>Channels</Text>
+    // keyboardShouldPersistTaps="handled": without it, the first tap on
+    // Create/Join while the keyboard is open only closes the keyboard and the
+    // button press is swallowed — which looks exactly like a dead button.
+    <ScrollView style={styles.container} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+      <Text style={styles.greeting}>Signed in as {userName}</Text>
 
-      <FlatList
-        data={joinedChannels}
-        keyExtractor={(item) => item.id}
-        renderItem={({ item }) => (
-          <Pressable
-            style={styles.channelRow}
-            onPress={() => navigation.navigate("Channel", { channel: item, userName })}
-          >
-            <Text style={styles.channelName}>{item.name}</Text>
-            <Text style={styles.channelMeta}>Invite: {item.inviteCode}</Text>
-          </Pressable>
-        )}
-        ListEmptyComponent={<Text style={styles.empty}>No channels yet — create or join one below.</Text>}
-      />
-
-      <View style={styles.formBlock}>
+      <View style={styles.card}>
         <Text style={styles.formLabel}>Create a channel</Text>
         <TextInput
           style={[styles.input, createError && styles.inputError]}
@@ -112,49 +153,83 @@ export default function ChannelsScreen({ navigation, joinedChannels, setJoinedCh
             setNewChannelName(t);
             if (createError) setCreateError(null);
           }}
-          editable={!creating}
+          editable={!busy}
           maxLength={30}
+          returnKeyType="done"
+          onSubmitEditing={handleCreate}
         />
         {createError ? <Text style={styles.errorText}>{createError}</Text> : null}
         <Pressable
-          style={[styles.button, creating && styles.buttonDisabled]}
+          style={[styles.button, (busy || !newChannelName.trim()) && styles.buttonDisabled]}
           onPress={handleCreate}
-          disabled={creating}
+          disabled={busy}
         >
           {creating ? <ActivityIndicator color="#fff" /> : <Text style={styles.buttonText}>Create</Text>}
         </Pressable>
       </View>
 
-      <View style={styles.formBlock}>
+      <View style={styles.card}>
         <Text style={styles.formLabel}>Join by invite code</Text>
         <TextInput
-          style={[styles.input, joinError && styles.inputError]}
+          style={[styles.input, styles.codeInput, joinError && styles.inputError]}
           placeholder="e.g. 7QK4LM"
           autoCapitalize="characters"
+          autoCorrect={false}
           value={joinCode}
           onChangeText={(t) => {
-            setJoinCode(t);
+            setJoinCode(normalizeInviteCode(t));
             if (joinError) setJoinError(null);
           }}
-          editable={!joining}
+          editable={!busy}
           maxLength={6}
+          returnKeyType="go"
+          onSubmitEditing={handleJoin}
         />
         {joinError ? <Text style={styles.errorText}>{joinError}</Text> : null}
         <Pressable
-          style={[styles.button, joining && styles.buttonDisabled]}
+          style={[styles.button, (busy || joinCode.length !== 6) && styles.buttonDisabled]}
           onPress={handleJoin}
-          disabled={joining}
+          disabled={busy}
         >
           {joining ? <ActivityIndicator color="#fff" /> : <Text style={styles.buttonText}>Join</Text>}
         </Pressable>
       </View>
-    </View>
+
+      <Text style={styles.sectionTitle}>My channels</Text>
+      {channels.length === 0 ? (
+        <Text style={styles.empty}>No channels yet — create or join one above.</Text>
+      ) : (
+        channels.map((item) => (
+          <Pressable
+            key={item.id}
+            style={styles.channelRow}
+            onPress={() => openChannel(item)}
+            onLongPress={() => confirmRemove(item)}
+          >
+            <Text style={styles.channelName}>{item.name}</Text>
+            <Text style={styles.channelMeta}>Invite code: {item.inviteCode}  ·  long-press to remove</Text>
+          </Pressable>
+        ))
+      )}
+    </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, padding: 16, paddingTop: 50, backgroundColor: "#fafafa" },
-  title: { fontSize: 22, fontWeight: "700", marginBottom: 12 },
+  container: { flex: 1, backgroundColor: "#fafafa" },
+  content: { padding: 16, paddingBottom: 40 },
+  title: { fontSize: 22, fontWeight: "700", marginBottom: 8, marginTop: 20 },
+  body: { color: "#555", marginBottom: 16 },
+  greeting: { color: "#666", marginBottom: 12 },
+  card: {
+    backgroundColor: "#fff",
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#e2e2e2",
+    padding: 14,
+    marginBottom: 14,
+  },
+  sectionTitle: { fontSize: 16, fontWeight: "700", marginTop: 6, marginBottom: 8 },
   channelRow: {
     padding: 14,
     borderRadius: 10,
@@ -166,34 +241,27 @@ const styles = StyleSheet.create({
   channelName: { fontSize: 16, fontWeight: "600" },
   channelMeta: { fontSize: 12, color: "#777", marginTop: 2 },
   empty: { color: "#888", paddingVertical: 20, textAlign: "center" },
-  formBlock: { marginTop: 14 },
-  formLabel: { fontSize: 13, color: "#555", marginBottom: 6 },
+  formLabel: { fontSize: 13, color: "#555", marginBottom: 6, fontWeight: "600" },
   input: {
     borderWidth: 1,
     borderColor: "#ccc",
     borderRadius: 8,
     padding: 10,
     backgroundColor: "#fff",
-    marginBottom: 4,
-  },
-  inputError: {
-    borderColor: "#c0392b",
-  },
-  errorText: {
-    color: "#c0392b",
-    fontSize: 12,
     marginBottom: 6,
+    fontSize: 16,
   },
+  codeInput: { letterSpacing: 4, fontWeight: "700" },
+  inputError: { borderColor: "#c0392b" },
+  errorText: { color: "#c0392b", fontSize: 13, marginBottom: 8 },
   button: {
     backgroundColor: "#2e6e5e",
     borderRadius: 8,
     padding: 12,
     alignItems: "center",
-    minHeight: 44,
+    minHeight: 46,
     justifyContent: "center",
   },
-  buttonDisabled: {
-    opacity: 0.6,
-  },
-  buttonText: { color: "#fff", fontWeight: "600" },
+  buttonDisabled: { opacity: 0.55 },
+  buttonText: { color: "#fff", fontWeight: "700", fontSize: 15 },
 });

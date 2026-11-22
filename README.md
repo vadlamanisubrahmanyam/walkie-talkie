@@ -18,28 +18,37 @@ No local Android SDK/Studio required. No EAS, no Play Store.
 .github/workflows/build-android.yml   CI: builds a signed release APK
 app/                                   all Expo/React Native source
   App.js                               navigation shell
-  src/screens/                         Channels, Channel (PTT), Contacts, Settings
+  src/screens/                         Channels, Channel (PTT), Settings
   src/services/                        audioService.js, firestoreService.js
-  src/firebaseConfig.js                fill in your Firebase project keys
-  firestore.rules                      security rules for channels/clips
+  src/firebaseConfig.js                Firebase project keys
+  firestore.rules                      security rules — MUST be published
+  firebase.json, .firebaserc           lets `firebase deploy --only firestore:rules` work
 ```
 
-## First-time setup
+## First-time setup (do these BEFORE testing — the app cannot work without them)
 
-1. Create a Firebase project → enable **Firestore** and **Storage**.
-2. Copy your web app config into `app/src/firebaseConfig.js`.
-3. Deploy `app/firestore.rules` (Firebase console → Firestore → Rules, paste and publish).
-4. Push to GitHub — the Actions workflow builds `app-release.apk` as a build artifact.
-5. Download the artifact, `adb install app-release.apk` on a test device (Nokia 8 / S24 / Android 16 device).
+Everything runs on the **free Spark plan**. Firebase Storage is no longer used
+(v0.2 stores voice clips inside Firestore), so no Blaze/billing upgrade is needed.
 
-## What v1 does
+1. **Create the Firestore database** — Firebase Console → project
+   `walkie-talkie-6f866` → Build → **Firestore Database** → *Create database*
+   → pick a location (e.g. `asia-south1`) → start in **production mode**.
+   If this step is skipped, Create/Join fail with "database does not exist"
+   or hang until the 20-second timeout.
+2. **Publish the security rules** — Firestore Database → **Rules** tab → replace
+   everything with the contents of `app/firestore.rules` → **Publish**.
+   If skipped, Create/Join fail with "Missing or insufficient permissions".
+   (Or from the `app/` folder: `npx firebase-tools login` then
+   `npx firebase-tools deploy --only firestore:rules`.)
+3. Push to GitHub — the Actions workflow builds `app-release.apk` as an artifact.
+4. Uninstall the old PocketPTT from the phone first (the stored state format
+   changed), then `adb install app-release.apk`.
+5. On each phone, enter a display name. On phone A, create a channel and share the
+   invite code; on phone B, join with that code. Hold the button to talk.
 
-- Create or join a **channel** by invite code (same closed-group model as FamilyCircle).
-- **Press-and-hold** the PTT button to record; release to upload.
-- Every member listening to that channel gets the clip pushed via a live Firestore
-  listener and it auto-plays.
-- No live audio streaming yet — each "transmission" is a short recorded clip
-  (typically 1–15s), which is why this works fine on flaky mobile data.
+Supported: Android 6.0+ (minSdk 23) — includes Nokia 8 (Android 9) and Samsung
+tablets. Any two devices on any network (WiFi on one, mobile data on the other)
+work, because all traffic relays through Firebase.
 
 ## Before your first real CI build
 
