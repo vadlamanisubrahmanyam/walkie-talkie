@@ -1,68 +1,63 @@
-# PocketPTT — Internet-based Walkie-Talkie (Android)
+# PocketPTT — walkie-talkie without a SIM (Android)
 
-Push-to-talk voice messaging over Firebase (Option A from the design doc:
-store-and-forward voice clips, not live streaming). No cellular voice, no
-paid relay infra — works over WiFi or mobile data.
+Push-to-talk voice between phones that have PocketPTT installed. No SIM or phone
+number needed. Two ways to connect, and you can switch on both:
 
-Follows the same build pattern as FamilyCircle / SpamGuard / CallVault:
+| Mode | Works over | Range | Needs |
+|---|---|---|---|
+| **Internet** | Wi-Fi or mobile data, any network on either side | Anywhere | Internet on each phone |
+| **Nearby** | Bluetooth / BLE / Wi-Fi Direct, picked automatically | ~30–100 m (more with relays) | Nothing: no internet, router or SIM |
+
+- **Live:** your voice is streamed in 250 ms blocks while you hold the button, so the others hear you about half a second later. It's not a recorded clip sent after you let go.
+- **Always on standby:** while a channel is on, a notification keeps the radio listening with the screen off or other apps open. Tap **Turn off** in the notification or in the app to stop.
+- **Bridge:** a phone with both modes on forwards between them. Someone out of internet coverage can talk to the internet channel through a nearby phone that has data.
+- **Mesh:** in Nearby mode, blocks are relayed up to 3 hops, so a phone in the middle extends the range.
+- **Half duplex:** like a real radio, one person talks at a time. If two people talk at once, you hear them one after the other.
+- **Recent list:** the last 10 received messages can be replayed with ▶.
+- **Tap-to-talk:** optional hands-free mode. Tap once to start, tap again to send.
+
+## Using it
+
+1. Install the APK on every phone and enter a name.
+2. One person taps **New channel**. The app makes a 6-letter code. Tap **Share** to send it.
+3. Everyone else taps **Join with code** and types it.
+4. On the channel screen, choose **Internet**, **Nearby**, or both. Hold the big button to talk and release to send.
+
+For offline use, the phones only need the same channel code. Join it once while online, or type the code with no internet and the app joins it for Nearby use. Nearby mode asks for the *Nearby devices* permission (Android 12+) or *Location* (Android 8–11). Keep Bluetooth and Wi-Fi switched on. Wi-Fi doesn't need to be connected to any network.
+
+## Getting the APK
+
+1. Commit and push this folder with GitHub Desktop (repo `walkie-talkie`, branch `main`).
+2. On GitHub, open **Actions → Build signed APK**, open the latest green run, and download **pocket-ptt-release-apk** under *Artifacts*.
+3. Unzip it and install `PocketPTT-2.0.<n>.apk` on each phone.
+
+**Upgrading from the old Expo PocketPTT (v0.x):** uninstall it first. The new app has a different package id (`com.subbu.pocketptt`) and signing key, so both would otherwise sit side by side.
+
+## Firebase (internet mode) — one-time step
+
+Internet mode uses the **Realtime Database** of Firebase project `walkie-talkie-6f866` via its REST API. There's no Firebase SDK and no `google-services.json`, and it stays on the free Spark plan. Firestore and Storage are no longer used.
+
+The database was created in *test mode*. Test-mode rules **expire after 30 days**, and after that every phone shows "Firebase refused access". To stop that, publish the permanent rules once:
+
+- Firebase console → **Realtime Database → Rules** → paste the contents of [`database.rules.json`](database.rules.json) → **Publish**,
+- or from this folder: `npx firebase-tools login` then `npx firebase-tools deploy --only database`.
+
+Old transmissions are deleted automatically after 10 minutes, so usage stays far below the free quota. Audio is about 8 KB/s while someone talks.
+
+## Project layout
 
 ```
-Expo managed workflow → expo prebuild → Gradle → GitHub Actions → signed APK → sideload via ADB
+app/src/main/java/com/subbu/pocketptt/
+  MainActivity.kt         Compose entry point
+  ui/Screens.kt           name, channel list, channel (PTT) screens
+  Radio.kt                the engine: mic, speaker, both links, bridging
+  PttService.kt           foreground service that keeps it on the air
+  audio/                  Recorder (16 kHz), Player (jitter buffer, one talker at a time), IMA-ADPCM codec
+  net/InternetLink.kt     Firebase RTDB REST + Server-Sent Events
+  net/NearbyLink.kt       Google Nearby Connections (P2P_CLUSTER mesh)
+app/release.keystore      committed self-signed signing key (see scripts/make_keystore.py)
+database.rules.json       Realtime Database rules to publish
 ```
 
-No local Android SDK/Studio required. No EAS, no Play Store.
-
-## Repo layout
-
-```
-.github/workflows/build-android.yml   CI: builds a signed release APK
-app/                                   all Expo/React Native source
-  App.js                               navigation shell
-  src/screens/                         Channels, Channel (PTT), Settings
-  src/services/                        audioService.js, firestoreService.js
-  src/firebaseConfig.js                Firebase project keys
-  firestore.rules                      security rules — MUST be published
-  firebase.json, .firebaserc           lets `firebase deploy --only firestore:rules` work
-```
-
-## First-time setup (do these BEFORE testing — the app cannot work without them)
-
-Everything runs on the **free Spark plan**. Firebase Storage is no longer used
-(v0.2 stores voice clips inside Firestore), so no Blaze/billing upgrade is needed.
-
-1. **Create the Firestore database** — Firebase Console → project
-   `walkie-talkie-6f866` → Build → **Firestore Database** → *Create database*
-   → pick a location (e.g. `asia-south1`) → start in **production mode**.
-   If this step is skipped, Create/Join fail with "database does not exist"
-   or hang until the 20-second timeout.
-2. **Publish the security rules** — Firestore Database → **Rules** tab → replace
-   everything with the contents of `app/firestore.rules` → **Publish**.
-   If skipped, Create/Join fail with "Missing or insufficient permissions".
-   (Or from the `app/` folder: `npx firebase-tools login` then
-   `npx firebase-tools deploy --only firestore:rules`.)
-3. Push to GitHub — the Actions workflow builds `app-release.apk` as an artifact.
-4. Uninstall the old PocketPTT from the phone first (the stored state format
-   changed), then `adb install app-release.apk`.
-5. On each phone, enter a display name. On phone A, create a channel and share the
-   invite code; on phone B, join with that code. Hold the button to talk.
-
-Supported: Android 6.0+ (minSdk 23) — includes Nokia 8 (Android 9) and Samsung
-tablets. Any two devices on any network (WiFi on one, mobile data on the other)
-work, because all traffic relays through Firebase.
-
-## Before your first real CI build
-
-`expo prebuild --clean` regenerates `android/` from scratch every run, so the
-release **signing config** needs to be wired in via a config plugin (or a
-small patch step in the workflow) pointing `android/app/build.gradle` at
-`release.keystore` — the same pattern used in CallVault for a fixed,
-committed signing identity. Add `ANDROID_KEYSTORE_BASE64` (and the
-matching store/key passwords) as GitHub Actions secrets once you've
-generated a keystore.
-
-## Known v1 limitations (see design doc for detail)
-
-- No offline / no-internet mode yet (WiFi-Direct is phase 2).
-- No push notification when app is backgrounded — only reacts while the
-  Channel screen is open. Background delivery via FCM is a near-term next step.
-- Android only.
+Android 8.0+ (minSdk 26). Nearby mode needs Google Play services, which ordinary Android phones have.
+Built by GitHub Actions. No local Android Studio or SDK needed.

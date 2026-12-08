@@ -1,0 +1,29 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "ch": {
+      "$code": {
+        ".read": "$code.length === 6",
+        "info": {
+          ".write": "$code.length === 6 && !data.exists()",
+          ".validate": "newData.hasChildren(['name']) && newData.child('name').isString() && newData.child('name').val().length <= 30"
+        },
+        "m": {
+          "$dev": {
+            ".write": "$code.length === 6",
+            ".validate": "newData.child('n').isString() && newData.child('n').val().length <= 24"
+          }
+        },
+        "tx": {
+          "$id": {
+            ".write": "$code.length === 6",
+            "c": {
+              "$seq": { ".validate": "newData.isString() && newData.val().length < 16000" }
+            }
+          }
+        }
+      }
+    }
+  }
+}
